@@ -12,6 +12,20 @@ import requests
 logger = logging.getLogger(__name__)
 
 
+def _format_ascii_art(ascii_art):
+    """
+    把字符画转成钉钉 markdown 中能保留排版的文本。
+    钉钉渲染时会折叠连续空格、合并连续的引用行：
+    空格替换为可见占位符（·）保留列宽，完全避开空白折叠；
+    每行末尾加两个空格实现换行。
+    """
+    lines = []
+    for line in ascii_art.splitlines():
+        body = line.replace(' ', '·') or '·'
+        lines.append('> ' + body + '  ')
+    return '\n'.join(lines)
+
+
 class DingTalkNotifier:
     """
     钉钉机器人通知器。
@@ -86,6 +100,23 @@ class DingTalkNotifier:
         }
         return self._send(payload)
 
+    def send_markdown(self, title, text, at_mobiles=None, at_all=False):
+        """
+        发送 markdown 消息
+        params:
+            title - 会话列表中透出的纯文本标题
+            text - markdown 格式的消息正文
+        """
+        payload = {
+            "msgtype": "markdown",
+            "markdown": {"title": title, "text": text},
+            "at": {
+                "atMobiles": at_mobiles or [],
+                "isAtAll": at_all,
+            },
+        }
+        return self._send(payload)
+
     def _send(self, payload):
         """
         发送消息,判断是否成功发送
@@ -103,9 +134,12 @@ class DingTalkNotifier:
             logger.error("钉钉通知发送异常: %s", e)
             return False
 
-    def send_motion_alert(self, camera_name, human_count):
+    def send_motion_alert(self, camera_name, human_count, ascii_art=None):
         """
         发送人形检测告警，带每摄像头冷却时间，返回是否实际发送
+        params:
+            ascii_art - 可选，告警画面的字符画；提供时以 markdown 消息发送，
+                        否则发送纯文本消息
         """
         now = time.time()
         with self._lock:
@@ -117,7 +151,20 @@ class DingTalkNotifier:
         from datetime import datetime
         time_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         content = f"【人形告警】摄像头 {camera_name} 于 {time_str} 检测到人形，数量: {human_count}"
-        sent = self.send_text(content)
+
+        if ascii_art:
+            # 用引用块承载字符画；告警信息行同样加行尾双空格以保证换行
+            text = (f"### 人形告警\n"
+                    f"> 摄像头：{camera_name}  \n"
+                    f"> 时间：{time_str}  \n"
+                    f"> 数量：{human_count}  \n\n"
+                    f"{_format_ascii_art(ascii_art)}")
+            sent = self.send_markdown(f"人形告警 {camera_name}", text)
+            if not sent:
+                # markdown 发送失败时退回纯文本，保证告警不丢
+                sent = self.send_text(content)
+        else:
+            sent = self.send_text(content)
 
         if sent:
             with self._lock:
@@ -149,8 +196,22 @@ def _run_test(webhook, secret=None, notify_cooldown=300):
     ok2 = notifier.send_motion_alert("test-camera", 1)
     print("结果: %s" % ("成功 ✅" if ok2 else "失败 ❌"))
 
-    if ok and ok2:
-        print("\n测试通过: 钉钉机器人工作正常，请到钉钉群确认已收到两条消息。")
+    print("=" * 50)
+    print("测试 3: 发送 markdown 字符画消息（模拟）")
+    print("=" * 50)
+    sample_art = "\n".join([
+        "  .----.  ",
+        " /      \\ ",
+        "|  o  o  |",
+        " \\  --  / ",
+        "  `----'  ",
+    ])
+    text = "### 字符画测试\n" + _format_ascii_art(sample_art)
+    ok3 = notifier.send_markdown("字符画测试", text)
+    print("结果: %s" % ("成功 ✅" if ok3 else "失败 ❌"))
+
+    if ok and ok2 and ok3:
+        print("\n测试通过: 钉钉机器人工作正常，请到钉钉群确认已收到三条消息。")
     else:
         print("\n测试失败: 请检查以下常见问题:")
         print("  1. webhook 地址是否正确（须包含 access_token）")

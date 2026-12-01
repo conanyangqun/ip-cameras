@@ -13,6 +13,7 @@ from human_detection import (detect_humans, draw_boxes, draw_roi, normalize_roi,
                              as_polygon_list, DEFAULT_YOLO_MODEL,
                              ROI_MODE_FILTER, ROI_MODE_CROP)
 from dingtalk import DingTalkNotifier
+from ascii_art import frame_to_ascii
 
 # 配置日志
 logging.basicConfig(
@@ -242,7 +243,13 @@ def process_camera(camera, store_path, notifier=None,
                     # 检测到人形时发送钉钉通知（内部带冷却时间和限流）
                     if notifier:
                         try:
-                            notifier.send_motion_alert(name, len(boxes))
+                            # 把当前画面转成字符画附在 markdown 告警中，不上传图片
+                            try:
+                                ascii_art = frame_to_ascii(frame)
+                            except Exception as e:
+                                logging.error(f"生成字符画失败: {e}")
+                                ascii_art = None
+                            notifier.send_motion_alert(name, len(boxes), ascii_art=ascii_art)
                         except Exception as e:
                             logging.error(f"发送钉钉通知出错: {e}")
                 elif now - last_save_time >= timelapse_interval:
