@@ -6,8 +6,8 @@
 
 - **多摄像头定时抓拍**：支持配置多个摄像头，每个摄像头独立线程采集，支持 TCP/UDP 传输协议
 - **人形检测智能保存**：
-  - 未检测到人形时，按 `timelapse_interval` 间隔保存延时摄影截图
-  - 检测到人形时，按 `motion_interval` 间隔保存截图，并额外保存带矩形框标注的图像（文件名带 `_detected` 后缀）
+  - 常规模式：按 `capture_cycle` 抓帧检测，未检测到人形时按 `timelapse_interval` 间隔保存延时摄影截图
+  - 警戒模式：检测到人形时立即保存原图和带矩形框标注的图像（文件名带 `_detected` 后缀），并进入持续 `alert_duration` 秒（默认 30 秒）的警戒模式；期间按 `motion_interval` 间隔抓帧保存，不再调用人形检测；超时后自动回到常规模式
 - **钉钉机器人告警**：检测到人形时自动推送告警消息到钉钉群，支持加签验证、全局限流（每分钟最多 20 条，符合钉钉平台限制）和每摄像头告警冷却时间
 - **ROI 检测区域**：可为每个摄像头配置多边形检测区域（归一化坐标），只有落在区域内的人形才算检出，用于屏蔽固定机位下墙角等区域的稳定误报
 - **离线人形检测**：可对已抓拍的图片文件夹批量执行人形检测，并输出带标注框的图片
@@ -33,6 +33,7 @@ pip install -r requirements.txt
     "store_path": "test",              // 截图保存目录
     "detection_method": "hog",         // 人形检测方法: hog=HOG+SVM(默认), yolo=YOLO ONNX(误报更低、更准)
     "yolo_model": "yolo26n.onnx",      // YOLO ONNX 模型文件路径（detection_method 为 yolo 时使用）
+    "alert_duration": 30,              // 警戒模式持续时间（秒），检测到人形后按 motion_interval 抓帧保存且不检测，默认 30
     "dingtalk": {                      // 钉钉机器人配置（可选）
         "enabled": false,              // 是否启用钉钉通知
         "webhook": "https://oapi.dingtalk.com/robot/send?access_token=xxxxxxxx",
@@ -45,9 +46,10 @@ pip install -r requirements.txt
             "name": "hutong",          // 摄像头名称（用于文件名和告警消息）
             "rtsp": "<real rtsp url>", // RTSP 流地址
             "protocol": "tcp",         // 传输协议: tcp / udp
-            "capture_cycle": 3,        // 检测周期（秒），决定检测灵敏度的最小粒度，需小于 motion_interval
+            "capture_cycle": 3,        // 常规模式下的抓帧检测周期（秒），决定检测灵敏度的最小粒度
             "timelapse_interval": 60,  // 无人形时的保存间隔（秒）
-            "motion_interval": 5,      // 检测到人形时的保存间隔（秒）
+            "motion_interval": 5,      // 警戒模式下的抓帧保存间隔（秒）
+            "alert_duration": 30,      // 警戒模式持续时间（秒），可选，覆盖顶层默认值
             "human_detection": true,   // 是否开启人形检测（默认开启）
             "human_detection_threshold": 0.4, // 每摄像头报出阈值（可选，默认 hog=0.75 / yolo=0.4）
             "roi_enabled": true,       // 是否启用 ROI 检测区域（可选，默认开启）
@@ -167,7 +169,8 @@ python select_roi.py --camera yuanzi --write
 ## 工作原理
 
 1. `camera_capture.py` 通过 `ffmpeg` 命令行从 RTSP 流抓取单帧图像
-2. 使用 OpenCV 内置 HOG+SVM 行人检测器（或 YOLO ONNX 模型）判断画面中是否有人形（含置信度、宽高比、尺寸、边缘密度过滤和非极大值抑制，降低误报）
+2. 常规模式按 `capture_cycle` 抓帧，使用 OpenCV 内置 HOG+SVM 行人检测器（或 YOLO ONNX 模型）判断画面中是否有人形（含置信度、宽高比、尺寸、边缘密度过滤和非极大值抑制，降低误报）
 3. 若配置了 `roi`，只保留落在该多边形区域内的人形：默认全图检测后过滤（`filter`），也可设为 `crop` 只把 ROI 区域送检测
-4. 根据检测结果动态选择保存间隔，并触发钉钉机器人告警
-5. 钉钉通知采用滑动窗口限流 + 每摄像头冷却双层保护，避免触发钉钉平台禁言（超限每分钟 20 条会被禁言 10 分钟）
+4. 未检测到人形时按 `timelapse_interval` 间隔保存延时摄影截图；检测到人形时立即保存原图与标注图，并进入 `alert_duration` 秒的警戒模式
+5. 警戒模式按 `motion_interval` 抓帧保存，期间不调用人形检测以节省算力；超时后自动回到常规模式
+6. 钉钉通知在进入警戒模式时发送，采用滑动窗口限流 + 每摄像头冷却双层保护，避免触发钉钉平台禁言（超限每分钟 20 条会被禁言 10 分钟）

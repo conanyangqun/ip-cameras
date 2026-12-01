@@ -139,7 +139,7 @@ def process_camera(camera, store_path, notifier=None,
         notifier - 钉钉通知器
         detection_method - 检测方法: hog / yolo
         yolo_model - YOLO ONNX 模型文件路径（method=yolo 时使用）
-        defaults - 顶层默认配置（roi / roi_mode / roi_overlap / roi_debug），
+        defaults - 顶层默认配置（roi / roi_mode / roi_overlap / roi_debug / alert_duration），
                    摄像头配置中未指定的项从这里回退
     """
     defaults = defaults or {}
@@ -158,10 +158,12 @@ def process_camera(camera, store_path, notifier=None,
     roi_overlap = camera.get('roi_overlap', defaults.get('roi_overlap'))
     # 是否在标注图上叠加 ROI 轮廓，便于事后核对标定是否贴合
     roi_debug = camera.get('roi_debug', defaults.get('roi_debug', False))
-    # 检测周期：每隔多少秒抓一帧做检测（决定检测灵敏度的最小粒度）
+    # 检测周期：非警戒状态下每隔多少秒抓一帧做检测（决定检测灵敏度的最小粒度）
     capture_cycle = max(camera.get('capture_cycle', 3), 1)
     timelapse_interval = camera.get('timelapse_interval', 60)
     motion_interval = camera.get('motion_interval', 5)
+    # 警戒模式持续时间：检测到人形后，按 motion_interval 抓帧保存且不再检测的时长
+    alert_duration = max(camera.get('alert_duration', defaults.get('alert_duration', 30)), 0)
     if not roi_enabled:
         roi = None
         roi_desc = "已关闭(整幅画面参与检测)"
@@ -180,21 +182,35 @@ def process_camera(camera, store_path, notifier=None,
         f"开始处理摄像头: {name}, 人形检测: {'开启' if human_detection else '关闭'}, "
         f"检测周期: {capture_cycle}秒, "
         f"延时摄影间隔: {timelapse_interval}秒, 人形间隔: {motion_interval}秒, "
+        f"警戒时长: {alert_duration}秒, "
         f"协议: {protocol}, 报出阈值: {conf_threshold if conf_threshold is not None else '默认'}, "
         f"ROI: {roi_desc}"
     )
 
     last_save_time = 0
+    alert_until = 0       # 警戒模式结束时间戳；当前时间小于它时处于警戒模式
+    alert_active = False  # 仅用于状态切换日志
 
     while True:
+        # 以抓帧前的时刻判定模式：警戒期间抓到的帧一律不送人形检测
+        alert_mode = time.time() < alert_until
+        if alert_active and not alert_mode:
+            logging.info(f"摄像头 {name} 警戒模式结束，回到延时摄影/检测模式")
+            alert_active = False
+
         frame = capture_frame(rtsp, protocol) # 获取当前帧
         now = time.time()
 
         if frame is not None:
-            boxes = []
-            motion = False
-            # 人形检测（关闭时跳过，仅按延时摄影间隔保存）
-            if human_detection:
+            if alert_mode:
+                # 警戒模式：只按 motion_interval 抓帧保存，跳过人形检测
+                if now - last_save_time >= motion_interval:
+                    if save_frame(frame, store_path, generate_filename(name)):
+                        last_save_time = now
+            elif human_detection:
+                # 检测模式：按 capture_cycle 抓帧并检测人形
+                boxes = []
+                motion = False
                 try:
                     boxes = detect_humans(frame, method=detection_method, yolo_model=yolo_model,
                                           conf_threshold=conf_threshold, roi=roi,
@@ -204,14 +220,10 @@ def process_camera(camera, store_path, notifier=None,
                     boxes = []
                 motion = len(boxes) > 0
 
-            # 根据是否检测到人形选择保存间隔
-            interval = motion_interval if motion else timelapse_interval
-            if now - last_save_time >= interval:
-                filename = generate_filename(name)
-                if save_frame(frame, store_path, filename):
-                    last_save_time = now
-                    # 检测到人形时，额外保存带矩形框标注的图像
-                    if motion:
+                if motion:
+                    # 检测到人形：先保存原图和带框标注图作为触发证据，再进入警戒模式
+                    if save_frame(frame, store_path, generate_filename(name)):
+                        last_save_time = now
                         annotated_filename = generate_filename(name, suffix='detected')
                         annotated = draw_boxes(frame, boxes)
                         if roi_debug and roi:
@@ -222,18 +234,28 @@ def process_camera(camera, store_path, notifier=None,
                         if save_frame(annotated, store_path, annotated_filename):
                             logging.info(f"标注图已保存: {annotated_filename}")
 
-            if motion:
-                # 检测到人形
-                logging.info(f"摄像头 {name} 检测到人形，数量: {len(boxes)}")
-                # 检测到人形时发送钉钉通知（内部带冷却时间和限流）
-                if notifier:
-                    try:
-                        notifier.send_motion_alert(name, len(boxes))
-                    except Exception as e:
-                        logging.error(f"发送钉钉通知出错: {e}")
+                    alert_until = now + alert_duration
+                    if not alert_active:
+                        logging.info(f"摄像头 {name} 检测到人形，数量: {len(boxes)}，"
+                                     f"进入警戒模式 {alert_duration} 秒")
+                        alert_active = True
+                    # 检测到人形时发送钉钉通知（内部带冷却时间和限流）
+                    if notifier:
+                        try:
+                            notifier.send_motion_alert(name, len(boxes))
+                        except Exception as e:
+                            logging.error(f"发送钉钉通知出错: {e}")
+                elif now - last_save_time >= timelapse_interval:
+                    # 未检测到人形：按 timelapse_interval 保存延时摄影截图
+                    if save_frame(frame, store_path, generate_filename(name)):
+                        last_save_time = now
+            elif now - last_save_time >= timelapse_interval:
+                # 人形检测关闭：仅按延时摄影间隔保存
+                if save_frame(frame, store_path, generate_filename(name)):
+                    last_save_time = now
 
-        # 等待下一个检测周期
-        time.sleep(capture_cycle)
+        # 警戒模式按 motion_interval 抓帧，检测模式按 capture_cycle 抓帧
+        time.sleep(motion_interval if time.time() < alert_until else capture_cycle)
 
 
 if __name__ == "__main__":
@@ -260,13 +282,14 @@ if __name__ == "__main__":
         else:
             logging.info("检测方法: hog")
 
-        # ROI 默认配置（顶层配置对所有摄像头生效，摄像头内同名配置可覆盖）
+        # 顶层默认配置（对所有摄像头生效，摄像头内同名配置可覆盖）
         defaults = {
             'roi': config.get('roi'),
             'roi_enabled': config.get('roi_enabled', True),
             'roi_mode': config.get('roi_mode', ROI_MODE_FILTER),
             'roi_overlap': config.get('roi_overlap'),
             'roi_debug': config.get('roi_debug', False),
+            'alert_duration': config.get('alert_duration', 30),
         }
 
         # 启动前校验 ROI 配置，避免运行中才发现配置错误

@@ -2,6 +2,7 @@
     "store_path": "test",
     "detection_method": "yolo",
     "yolo_model": "/xxx/yolo26n.640.onnx",
+    "alert_duration": 30,
     "dingtalk": {
         "enabled": false,
         "webhook": "https://oapi.dingtalk.com/robot/send?access_token=xxxxxxxx",
@@ -17,6 +18,7 @@
             "capture_cycle": 3,
             "timelapse_interval": 60,
             "motion_interval": 5,
+            "alert_duration": 30,
             "human_detection": true,
             "human_detection_threshold": 0.4,
             "roi_enabled": true,
